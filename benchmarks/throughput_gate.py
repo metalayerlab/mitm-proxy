@@ -115,7 +115,7 @@ def decide(
     proxy_ttfb_s: Sequence[float],
     baseline_ttfb_s: Sequence[float],
     cpu_cores: float | None,
-    mark: PassMark = PassMark(),  # noqa: B008 - frozen, so one shared default is safe
+    mark: PassMark = PassMark(),  # frozen, so one shared default is safe
 ) -> Verdict:
     """Pass, fail or inconclusive against the pass mark, with the numbers and every reason."""
     numbers: dict[str, float | None] = {}
