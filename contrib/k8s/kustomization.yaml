@@ -28,4 +28,4 @@ configMapGenerator:
       - config.yaml
 images:
   - name: ghcr.io/metalayerlab/mitm-proxy
-    newTag: "0.3.9" # x-release-please-version
+    newTag: "0.3.10" # x-release-please-version

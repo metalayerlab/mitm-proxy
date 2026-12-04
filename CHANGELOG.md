@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.10](https://github.com/metalayerlab/mitm-proxy/compare/v0.3.9...v0.3.10) (2026-12-04)
+
+
+### 🐛 Bug Fixes
+
+* **benchmarks:** drop an unused noqa that fails ruff ([#66](https://github.com/metalayerlab/mitm-proxy/issues/66)) ([37921f2](https://github.com/metalayerlab/mitm-proxy/commit/37921f27f5ead453baaf44ff1ee0dd800bd8d1a2))
+
 ## [0.3.9](https://github.com/metalayerlab/mitm-proxy/compare/v0.3.8...v0.3.9) (2026-12-04)
 
 
