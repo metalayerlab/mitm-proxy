@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.9](https://github.com/metalayerlab/mitm-proxy/compare/v0.3.8...v0.3.9) (2026-12-04)
+
+
+### ✨ Features
+
+* **upstream:** chain through exit proxies (design 0013, step 1) ([#49](https://github.com/metalayerlab/mitm-proxy/issues/49)) ([50c3985](https://github.com/metalayerlab/mitm-proxy/commit/50c3985f1bc8a4fe0be11775eaab7593d663d08c))
+
 ## [0.3.8](https://github.com/metalayerlab/mitm-proxy/compare/v0.3.7...v0.3.8) (2026-11-04)
 
 
