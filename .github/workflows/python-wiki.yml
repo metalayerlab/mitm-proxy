@@ -3,6 +3,8 @@
 # this workflow, outside `ci` because it reruns when a label changes, checks the docs changed
 # with the code, and mirrors docs/wiki/ one way to the GitHub wiki. Never edit the GitHub
 # wiki directly: the next publish overwrites it. See the wiki's Contributing page.
+# The docs-touched job stops after CI_TIMEOUT_MINUTES (a repository variable; 15 when unset); the
+# other two have fixed limits (template-base decision 0009).
 name: Wiki
 
 on:
@@ -20,7 +22,8 @@ jobs:
   docs-touched:
     name: Docs updated with the code
     if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'no-docs-needed') && !startsWith(github.head_ref, 'release-please--')
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private && vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: ${{ fromJSON(vars.CI_TIMEOUT_MINUTES || '15') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -33,7 +36,10 @@ jobs:
   labels:
     name: The no-docs-needed label exists
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private && vars.CI_RUNNER || 'ubuntu-latest' }}
+    # Never runs on a pull request: a fixed limit (template-base decision 0009). One gh
+    # call, seconds; 5 leaves generous room.
+    timeout-minutes: 5
     permissions:
       issues: write
     steps:
@@ -46,23 +52,34 @@ jobs:
   publish:
     name: Publish to the GitHub wiki
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    # Stays hosted for now: it pushes to the wiki repository (its own change, A2).
     runs-on: ubuntu-latest
+    # Never runs on a pull request: a fixed limit (template-base decision 0009). A checkout,
+    # a clone and a push, under a minute; 10 leaves generous room for a large wiki.
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # The wiki repository exists only once its first page has been created in
-      # the web UI (one-off; see template-python's README).
+      # the web UI (one-off; see template-python's README). Until then the step
+      # skips with a notice; any other failure to reach it (auth, network) fails.
       - name: Mirror docs/wiki/ to ${{ github.repository }}.wiki
         env:
           TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           url="https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.wiki.git"
-          if ! git clone --depth 1 "$url" "$RUNNER_TEMP/wiki"; then
-            echo "::error::No wiki repository yet: enable the wiki and create its first page once in the web UI"
+          if ! git ls-remote --quiet "$url" >/dev/null 2>"$RUNNER_TEMP/ls-remote.err"; then
+            cat "$RUNNER_TEMP/ls-remote.err" >&2
+            if grep -q "Repository not found" "$RUNNER_TEMP/ls-remote.err"; then
+              echo "::notice::No wiki repository yet, so nothing to publish: enable the wiki and create its first page once in the web UI"
+              exit 0
+            fi
+            echo "::error::Could not reach the wiki repository"
             exit 1
           fi
+          git clone --depth 1 "$url" "$RUNNER_TEMP/wiki"
           cd "$RUNNER_TEMP/wiki"
           find . -mindepth 1 -maxdepth 1 ! -name .git -exec rm -rf {} +
           cp -r "$GITHUB_WORKSPACE"/docs/wiki/. .

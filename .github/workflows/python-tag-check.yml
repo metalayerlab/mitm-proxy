@@ -25,7 +25,11 @@ concurrency:
 
 jobs:
   tag-check:
+    # Stays hosted: it takes the release App token (A2 moves it).
     runs-on: ubuntu-latest
+    # Scheduled, never on a pull request: a fixed limit (template-base decision 0009). Usually
+    # under a minute; each newer tag costs a uv lock and a PR, so 15 leaves room for several.
+    timeout-minutes: 15
     steps:
       - id: app-token
         if: vars.RELEASE_APP_CLIENT_ID != ''

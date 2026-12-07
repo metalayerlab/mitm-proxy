@@ -1,7 +1,11 @@
 [project]
 name = "mitm-proxy"
 # Owned by release-please: never edit by hand (see the wiki's Release-Process page).
+<<<<<<< before updating
 version = "0.3.9"
+=======
+version = "0.0.0"
+>>>>>>> after updating
 description = "Async Python MITM proxy with a self-signed CA — HTTP/1.1 & HTTP/2, pluggable middleware for inspecting and rewriting traffic in flight."
 readme = "README.md"
 requires-python = ">=3.13"
@@ -11,6 +15,10 @@ dependencies = [
     "pyyaml>=6.0",
     "typer>=0.15",
     "fastapi>=0.115",
+    # opentelemetry-api 1.46.0 breaks fastapi (up to at least 0.165.1): requests raise TypeError from
+    # get_logger, and the opentelemetry._logs it imports is deprecated. Remove this line when a
+    # fastapi release works with it, and raise fastapi's minimum to that release.
+    "opentelemetry-api<1.46",
     "uvicorn>=0.34",
     "h2>=4.4.1",
     "h11>=0.16.0",
