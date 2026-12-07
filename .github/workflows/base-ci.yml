@@ -1,6 +1,17 @@
 # Template-owned: template-base. Change it there and pull it in with `copier update`.
 # The one required check is `ci`, whatever the stack: point branch protection at it.
 # Stack jobs live in the stack overlay's stack-ci.yml (a slot); checks in scripts/checks.d/.
+#
+# CI_RUNNER (a repository variable, one runner label): in a private repository, these jobs
+# run on that runner instead of ubuntu-latest. A public repository always runs hosted, set
+# or not: a self-hosted runner must never run a public repository's or a fork's code
+# (template-base decision 0009). The runner needs each job's tools on its PATH or in
+# $CI_TOOLS_BIN; unset the variable to go hosted.
+#
+# CI_TIMEOUT_MINUTES (a repository variable, a whole number of minutes): every job here, and
+# each job in stack-ci.yml, stops after it, 15 when unset (template-base decision 0009). Raise it
+# for a slow project rather than editing this file; a value that isn't a number fails the run.
+# The `ci` job writes each job's times to the run summary and warns at 70% of the limit.
 name: CI
 
 # Branches are checked through their PR: pushing to a branch with an open PR
@@ -22,19 +33,21 @@ concurrency:
 jobs:
   secrets:
     name: Secret scan
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private && vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: ${{ fromJSON(vars.CI_TIMEOUT_MINUTES || '15') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
       # Allow-list false positives in .gitleaks.toml, never by disabling the job.
-      # The image and arguments live in the script, so a local run matches this one.
+      # The version and arguments live in the script, so a local run matches this one.
       - name: gitleaks
         run: scripts/check-docs-secrets.sh secrets
 
   personal-data:
     name: Personal data guard
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private && vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: ${{ fromJSON(vars.CI_TIMEOUT_MINUTES || '15') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # PERSONAL_DATA_DENYLIST is an optional repository secret: one string per line.
@@ -45,10 +58,22 @@ jobs:
 
   checks:
     name: Checks
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private && vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: ${{ fromJSON(vars.CI_TIMEOUT_MINUTES || '15') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+<<<<<<< before updating
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+=======
+      # uv's cache and Pythons in the runner's temp folder, as on a hosted runner: on CI_RUNNER its
+      # defaults are under $HOME, where one job's download becomes the next job's tool
+      # (template-base decision 0009).
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        env:
+          UV_PYTHON_INSTALL_DIR: ${{ runner.temp }}/uv-python-dir
+        with:
+          cache-local-path: ${{ runner.temp }}/setup-uv-cache
+>>>>>>> after updating
       # Every template's checks, in order: scripts/checks.d/* (00-base first).
       - name: scripts/checks.sh
         run: sh scripts/checks.sh
@@ -59,11 +84,14 @@ jobs:
 
   workflows:
     name: Workflow lint
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private && vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: ${{ fromJSON(vars.CI_TIMEOUT_MINUTES || '15') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The version and arguments live in the script: the tool on PATH or in the runner's tools
+      # folder, else the pinned Docker image, so a local run matches this one.
       - name: actionlint
-        run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -color
+        run: scripts/check-workflows.sh
 
   # The required check. A job can't run steps and call a reusable workflow, so `ci`
   # gathers the others: it passes only if each passed (or was skipped by its own `if`).
@@ -71,8 +99,35 @@ jobs:
     name: ci
     if: always()
     needs: [secrets, personal-data, checks, stack, workflows]
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private && vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: ${{ fromJSON(vars.CI_TIMEOUT_MINUTES || '15') }}
+    # actions: read for the timing summary's jobs API call.
+    permissions:
+      contents: read
+      actions: read
     steps:
+      # The timing summary (decision 0009) never decides `ci`: a failed or slow checkout, a missing
+      # script or a missing python3 costs the summary only. The last step alone decides.
+      - name: Fetch the timing script
+        continue-on-error: true
+        timeout-minutes: 2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          sparse-checkout: scripts/ci-timing.py
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Job timings
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_TIMEOUT_MINUTES: ${{ vars.CI_TIMEOUT_MINUTES || '15' }}
+        run: |
+          if [ -f scripts/ci-timing.py ] && command -v python3 > /dev/null 2>&1; then
+            python3 scripts/ci-timing.py
+          else
+            echo "::notice::no timing summary: scripts/ci-timing.py or python3 is missing"
+          fi
       - name: Every job passed
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
@@ -86,7 +141,8 @@ jobs:
   metadata:
     name: GitHub's About box
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private && vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: ${{ fromJSON(vars.CI_TIMEOUT_MINUTES || '15') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Matches .github/repository.toml?
