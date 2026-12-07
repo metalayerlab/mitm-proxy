@@ -1,6 +1,12 @@
 # Template-owned: template-python. The stack slot base-ci.yml's required `ci` job calls:
 # the jobs that need the project installed. Cheap checks (the wiki standard, version and
 # lock file) run in base-ci's `checks` job through scripts/checks.d/20-python.sh.
+# Runner: the Test, Breaking API, Integration and Markdown lint jobs run on the runner label in the
+# repository variable CI_RUNNER only when the repository is private (template-base decision 0009);
+# a public repository, or CI_RUNNER unset, runs them on ubuntu-latest. On a self-hosted runner they
+# install nothing outside $RUNNER_TEMP, the workspace and the runner's tool cache.
+# Each job stops after CI_TIMEOUT_MINUTES (a repository variable, whole minutes; 15 when unset):
+# raise it for a slow project rather than editing this file (template-base decision 0009).
 name: Stack
 
 on:
@@ -12,7 +18,8 @@ permissions:
 jobs:
   test:
     name: Test (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.repository.private && vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: ${{ fromJSON(vars.CI_TIMEOUT_MINUTES || '15') }}
     strategy:
       fail-fast: false
       matrix:
@@ -20,19 +27,25 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+<<<<<<< before updating
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+=======
+      # uv's cache and the Pythons it installs under $RUNNER_TEMP, as on a GitHub-hosted runner
+      # (setup-uv's default on a self-hosted one is $HOME, which outlives the job).
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        env:
+          UV_PYTHON_INSTALL_DIR: ${{ runner.temp }}/uv-python-dir
+>>>>>>> after updating
         with:
+          cache-local-path: ${{ runner.temp }}/setup-uv-cache
           python-version: ${{ matrix.python-version }}
           enable-cache: true
 
       # The `build:` packages in contrib/system-packages.txt (project-owned), for
-      # dependencies that build from source. None listed: nothing is installed.
+      # dependencies that build from source. None listed: nothing is installed. On a
+      # self-hosted runner they must already be installed (the script says why).
       - name: System packages
-        run: |
-          if grep -q '^build:.*[^[:space:]]' contrib/system-packages.txt; then
-            sudo apt-get update
-            sed -n 's/^build://p' contrib/system-packages.txt | xargs sudo apt-get install -y --no-install-recommends
-          fi
+        run: bash scripts/system-packages.sh build
 
       - name: Install (from the lock file)
         run: uv sync --locked
@@ -54,22 +67,77 @@ jobs:
           uv run python -c "import mitm_proxy; print('mitm_proxy', mitm_proxy.__version__)"
           uv run mitm-proxy --help > /dev/null
 
-      - name: Generated wiki sections are current
+      - name: Generated wiki sections and docs/openapi.json are current
         if: matrix.python-version == '3.13'
         run: uv run scripts/gen-wiki.py --check
 
-  markdown:
-    name: Markdown lint
-    runs-on: ubuntu-latest
+  # docs/openapi.json against the base branch's (the Test job keeps it current): a breaking
+  # change to the HTTP contract fails unless the PR declares it, with `!` in its Conventional
+  # Commit title (`feat!: ...`) or `BREAKING CHANGE:` in its body, so release-please bumps the
+  # major version. Pull requests only (template-python decision 0005).
+  api-breaking:
+    name: Breaking API changes are declared
+    if: github.event_name == 'pull_request'
+    runs-on: ${{ github.event.repository.private && vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: ${{ fromJSON(vars.CI_TIMEOUT_MINUTES || '15') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      # The image, globs and config live in the script, so a local run matches this one.
+
+      - name: Install oasdiff
+        env:
+          VERSION: 1.35.0
+          SHA256: a8023002fcb2eaa7f5758148a9303cb63d33b939886df312268bc0fc7b939140
+        # Under $RUNNER_TEMP, never $HOME: on a self-hosted runner the download must not outlive the job.
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          curl -fsSL -o "$RUNNER_TEMP/oasdiff.tar.gz" \
+            "https://github.com/oasdiff/oasdiff/releases/download/v$VERSION/oasdiff_${VERSION}_linux_amd64.tar.gz"
+          echo "$SHA256  $RUNNER_TEMP/oasdiff.tar.gz" | sha256sum -c --quiet
+          tar -xzf "$RUNNER_TEMP/oasdiff.tar.gz" -C "$RUNNER_TEMP/bin" oasdiff
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Compare docs/openapi.json with the base branch's
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          TITLE: ${{ github.event.pull_request.title }}
+          BODY: ${{ github.event.pull_request.body }}
+        run: |
+          git fetch --quiet --depth=1 origin "$BASE_REF"
+          if ! git cat-file -e FETCH_HEAD:docs/openapi.json 2> /dev/null; then
+            echo "$BASE_REF has no docs/openapi.json yet: nothing to compare"
+            exit 0
+          fi
+          git show FETCH_HEAD:docs/openapi.json > "$RUNNER_TEMP/base-openapi.json"
+          rc=0
+          oasdiff breaking "$RUNNER_TEMP/base-openapi.json" docs/openapi.json --fail-on ERR || rc=$?
+          [ "$rc" -ne 0 ] || exit 0
+          # 1 is "breaking changes found"; anything else is oasdiff failing.
+          [ "$rc" -eq 1 ] || { echo "::error::oasdiff failed (exit $rc)"; exit "$rc"; }
+          if printf '%s\n' "$TITLE" | grep -qE '^[a-z]+(\([^)]*\))?!:' \
+              || printf '%s\n' "$BODY" | grep -q '^BREAKING[ -]CHANGE:'; then
+            echo "::warning::Breaking API change, declared by this PR: release-please bumps the major version"
+            exit 0
+          fi
+          echo "::error::Breaking API change: make it compatible, or declare it (feat!: in the PR title, or BREAKING CHANGE: in its body)"
+          exit 1
+
+  markdown:
+    name: Markdown lint
+    runs-on: ${{ github.event.repository.private && vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: ${{ fromJSON(vars.CI_TIMEOUT_MINUTES || '15') }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The pinned version, globs and config live in the script (markdownlint-cli2 on PATH or in the
+      # runner's tools folder, else the pinned Docker image), so a local run matches this one.
       - name: markdownlint
         run: scripts/check-markdown.sh
 
   manifests:
     name: Dockerfile and contrib manifests
+    # Stays hosted: it needs the docker CLI (`docker compose config`) and installs hadolint and
+    # kubeconform into the shared $HOME/.local/bin. Moves to the guarded CI_RUNNER once those are on the runner.
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ fromJSON(vars.CI_TIMEOUT_MINUTES || '15') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Install validators
