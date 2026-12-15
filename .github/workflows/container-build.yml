@@ -9,6 +9,9 @@
 # The stack's release workflow never names this one: this follows it by its name, `Release`
 # (workflow_run fires even when release-please used GITHUB_TOKEN), and builds the v* tag it
 # made at that commit, if any (template-container decision 0001).
+#
+# Both jobs stop after CI_TIMEOUT_MINUTES (a repository variable, whole minutes; 15 when unset), release
+# builds included: raise it for a slow image rather than editing this file (template-base decision 0009).
 name: Docker image
 
 on:
@@ -43,6 +46,7 @@ jobs:
   # Which tag to build: a manual run's input, or the release the `Release` run just tagged.
   resolve:
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ fromJSON(vars.CI_TIMEOUT_MINUTES || '15') }}
     outputs:
       tag: ${{ steps.tag.outputs.tag }}
       latest: ${{ steps.tag.outputs.latest }}
@@ -79,6 +83,7 @@ jobs:
     needs: resolve
     if: needs.resolve.outputs.skip != 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: ${{ fromJSON(vars.CI_TIMEOUT_MINUTES || '15') }}
     permissions:
       contents: read
       packages: write
@@ -114,7 +119,7 @@ jobs:
             type=semver,pattern={{major}},value=${{ needs.resolve.outputs.tag }},enable=${{ needs.resolve.outputs.tag != '' && !startsWith(needs.resolve.outputs.tag, 'v0.') }}
             type=raw,value=latest,enable=${{ needs.resolve.outputs.latest == 'true' }}
 
-      # Build for this runner only and prove the container starts and answers.
+      # Build for this runner only and prove the container starts, answers and reports healthy.
       - name: Build for the smoke test
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
@@ -126,16 +131,39 @@ jobs:
 
       - name: Smoke test (/healthz)
         run: |
-          docker run -d --name smoke -p 127.0.0.1:8080:8080 smoke:ci
+          # --health-start-interval runs the image's own HEALTHCHECK every second during its start
+          # period, so a healthy container says so in seconds instead of after the first 30s interval.
+          docker run -d --name smoke --health-start-interval=1s -p 127.0.0.1:8080:8080 smoke:ci
+          fail() { echo "::error::$1"; docker logs smoke; exit 1; }
+
+          # From the runner: the published port answers.
+          answered=""
           for _ in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:8080/healthz; then
-              echo; echo "✓ healthy"; docker rm -f smoke > /dev/null; exit 0
-            fi
+            if curl -fsS http://127.0.0.1:8080/healthz; then answered=1; echo; break; fi
             sleep 1
           done
-          echo "::error::no answer on /healthz after 30s"
-          docker logs smoke
-          exit 1
+          [ -n "$answered" ] || fail "no answer on /healthz after 30s"
+
+          # The gate: Docker's own health status, from the image's HEALTHCHECK. An image without
+          # one has no .State.Health, so there is nothing to wait for.
+          status=$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{end}}' smoke)
+          if [ -z "$status" ]; then
+            echo "The image has no HEALTHCHECK: not waiting for a health status"
+          else
+            for _ in $(seq 1 120); do
+              read -r state status <<< "$(docker inspect --format '{{.State.Status}} {{.State.Health.Status}}' smoke)"
+              [ "$state" = running ] || fail "the container stopped ($state) before it reported healthy"
+              [ "$status" = starting ] || break
+              sleep 1
+            done
+            if [ "$status" != healthy ]; then
+              echo "Last health check:"
+              docker inspect --format '{{json .State.Health}}' smoke \
+                | jq -r '.Log[-1] // empty | "exit code \(.ExitCode)\n\(.Output)"'
+              fail "the HEALTHCHECK says $status, not healthy, within 120s"
+            fi
+          fi
+          echo "✓ healthy"; docker rm -f smoke > /dev/null
 
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         if: github.event_name != 'pull_request'
