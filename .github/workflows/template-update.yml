@@ -1,11 +1,13 @@
 # Template-owned: template-base. Weekly: pull each template's latest release into this
 # repo with `copier update`, one PR per template, so each one keeps its own blast radius
 # and can be reverted on its own. Base first, then the stack overlay, then feature
-# overlays by name. Conflicts are left inline as <<<<<<< markers, listed in the PR.
+# overlays by name. A conflict in a file the template owns is resolved to the template's side
+# (decision 0011); any other is left inline as <<<<<<< markers, listed in the PR.
 #
-# The token, best first: the pin-bump GitHub App when PIN_BUMP_APP_CLIENT_ID is set
-# (it has the workflows permission), else the release App when RELEASE_APP_CLIENT_ID
-# is set, else GITHUB_TOKEN. An App's PR runs CI, and an App can read a private
+# The token, best first (template-base's decision 0004): the update role's GitHub App
+# when UPDATE_APP_CLIENT_ID is set (or, until it's removed, the legacy PIN_BUMP_APP_*),
+# with the workflows permission; else the release role's App when RELEASE_APP_CLIENT_ID
+# is set; else GITHUB_TOKEN. An App's PR runs CI, and an App can read a private
 # template. Only the first can push a change to .github/workflows/: with the others,
 # an update that touches them opens an issue asking for a local `copier update`, and
 # so does a push or PR that fails anyway.
@@ -23,7 +25,11 @@ permissions:
 
 jobs:
   plan:
+    # Both jobs stay hosted: `update` needs the update App token (the workflows permission) and
+    # the App private key must not reach a self-hosted runner.
     runs-on: ubuntu-latest
+    # Scheduled, never on a pull request: a fixed limit. Ordering the answers files takes seconds.
+    timeout-minutes: 5
     outputs:
       templates: ${{ steps.order.outputs.templates }}
     steps:
@@ -41,7 +47,11 @@ jobs:
 
   update:
     needs: plan
+    # Hosted, never CI_RUNNER: it holds the update App's private key (see `plan`).
     runs-on: ubuntu-latest
+    # Scheduled, never on a pull request: a fixed limit, per template. copier update and
+    # post-update.sh (a lock refresh, say) take a few minutes; 30 leaves room for a slow one.
+    timeout-minutes: 30
     strategy:
       # In order, one at a time: each PR starts from main and stands alone.
       max-parallel: 1
@@ -49,33 +59,38 @@ jobs:
       matrix:
         answers: ${{ fromJSON(needs.plan.outputs.templates) }}
     steps:
-      # An App with the workflows permission (the pin-bump App, template-base's decision 0002).
+      # The update role: an App with the workflows permission (Courier, template-base's decisions 0002, 0004).
       - id: workflows-app
-        if: vars.PIN_BUMP_APP_CLIENT_ID != ''
+        if: (vars.UPDATE_APP_CLIENT_ID != '' || vars.PIN_BUMP_APP_CLIENT_ID != '')
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
-          client-id: ${{ vars.PIN_BUMP_APP_CLIENT_ID }}
-          private-key: ${{ secrets.PIN_BUMP_APP_PRIVATE_KEY }}
+          # The role's names first, else the legacy ones, as a pair (decision 0004).
+          client-id: ${{ vars.UPDATE_APP_CLIENT_ID || vars.PIN_BUMP_APP_CLIENT_ID }}
+          private-key: ${{ vars.UPDATE_APP_CLIENT_ID != '' && secrets.UPDATE_APP_PRIVATE_KEY || secrets.PIN_BUMP_APP_PRIVATE_KEY }}
+          # The owner's whole installation, so the token can read a private template too.
           owner: ${{ github.repository_owner }}
           permission-contents: write
           permission-pull-requests: write
           permission-workflows: write
 
-      # Else the release App, taken to lack the workflows permission: it may move tags, so it stays narrow.
+      # Else the release role, never with the workflows permission: it may move tags, so it stays narrow.
       - id: release-app
-        if: vars.PIN_BUMP_APP_CLIENT_ID == '' && vars.RELEASE_APP_CLIENT_ID != ''
+        if: vars.UPDATE_APP_CLIENT_ID == '' && vars.PIN_BUMP_APP_CLIENT_ID == '' && vars.RELEASE_APP_CLIENT_ID != ''
         uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
         with:
           client-id: ${{ vars.RELEASE_APP_CLIENT_ID }}
           private-key: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+          # The owner's whole installation, so the token can read a private template too.
           owner: ${{ github.repository_owner }}
+          permission-contents: write
+          permission-pull-requests: write
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           token: ${{ steps.workflows-app.outputs.token || steps.release-app.outputs.token || github.token }}
 
-      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
 
       - name: copier update
         env:
@@ -98,15 +113,55 @@ jobs:
             echo "TO=${after#_commit: }"
           } >> "$GITHUB_ENV"
 
-      # After the merge, so the project's edits are already in: every template's
-      # scripts/post-update.d/* (a lock file refresh, say). It can fail on an inline
-      # conflict; the PR still opens and says so.
+      # After the merge, so the project's edits are already in: first the template's side in
+      # conflicts in template-owned workflows and scripts (scripts/owned-conflicts.py, decision
+      # 0011), then every template's scripts/post-update.d/* (a lock file refresh, say). It can
+      # fail on an inline conflict left for a person; the PR still opens and says so.
       - name: scripts/post-update.sh
+        env:
+          OWNED_CONFLICTS_REPORT: ${{ runner.temp }}/owned-conflicts.md
         run: |
           if ! sh scripts/post-update.sh; then
             echo "::warning::scripts/post-update.sh failed after the update"
             echo "POST_UPDATE_FAILED=1" >> "$GITHUB_ENV"
           fi
+
+      # What owned-conflicts.py replaced, for the PR body. The report holds the project's own
+      # text, so it goes into GITHUB_ENV under a random delimiter, cut at 20,000 characters.
+      - name: What was taken from the template
+        env:
+          OWNED_CONFLICTS_REPORT: ${{ runner.temp }}/owned-conflicts.md
+        run: |
+          [ -s "$OWNED_CONFLICTS_REPORT" ] || exit 0
+          python3 - << 'PY'
+          import os
+          import re
+          import secrets
+          from pathlib import Path
+
+          limit = 20000
+          text = Path(os.environ["OWNED_CONFLICTS_REPORT"]).read_text(encoding="utf-8", errors="replace")
+          if len(text) > limit:
+              lines, used, closing = [], 0, None
+              for line in text.split("\n"):
+                  if used + len(line) + 1 > limit:
+                      break
+                  lines.append(line)
+                  used += len(line) + 1
+                  if re.fullmatch(r"`{3,}", line):
+                      closing = line if closing is None else closing if len(line) < len(closing) else None
+              text = "\n".join(lines) + "\n" + (closing + "\n" if closing else "")
+              text += "\n(Cut at 20,000 characters: the rest is in the log of the `scripts/post-update.sh` step.)\n"
+          note = "### Taken from the template\n\n"
+          note += "Conflicts in files this template owns were resolved to the template's side"
+          note += " by `scripts/owned-conflicts.py`. The project's lines it dropped, and the newer pins it kept:\n\n"
+          note += text
+          delimiter = "EOF_" + secrets.token_hex(16)
+          while delimiter in note:
+              delimiter = "EOF_" + secrets.token_hex(16)
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              env.write(f"TAKEN_NOTE<<{delimiter}\n{note.rstrip()}\n{delimiter}\n")
+          PY
 
       # Copier leaves each conflicted file unmerged in git's index, and the PR step
       # can't check out over that: stage them, markers and all. The PR body lists
@@ -169,6 +224,8 @@ jobs:
           body: |
             `copier update` from ${{ env.TEMPLATE }} **${{ env.FROM }}** to **${{ env.TO }}**.
 
+            ${{ env.TAKEN_NOTE }}
+
             ${{ env.CONFLICTS_NOTE }}
 
             ${{ env.POST_UPDATE_FAILED == '1' && (env.CONFLICTS_NOTE != '' && '**`scripts/post-update.sh` failed after the update**, probably on those markers (see the workflow log): once they are resolved, run it and commit what it changes.' || '**`scripts/post-update.sh` failed after the update** (see the workflow log): run it and commit what it changes.') || '' }}
@@ -190,7 +247,7 @@ jobs:
             WHY_LOCAL="couldn't be pushed or its PR opened (see [the run](${RUN})). GitHub refuses a change to \`.github/workflows/\` from a token without the \`workflows\` permission."
           fi
           title="chore: update from ${TEMPLATE} ${TO} (run locally)"
-          body="${TEMPLATE} **${FROM}** → **${TO}** ${WHY_LOCAL} Run \`uvx copier update -a ${ANSWERS} --trust --skip-tasks --conflict inline\` then \`sh scripts/post-update.sh\` locally and open the PR, or give this repository a GitHub App with the \`workflows\` permission (the variable \`PIN_BUMP_APP_CLIENT_ID\` and the secret \`PIN_BUMP_APP_PRIVATE_KEY\`)."
+          body="${TEMPLATE} **${FROM}** → **${TO}** ${WHY_LOCAL} Run \`uvx copier update -a ${ANSWERS} --trust --skip-tasks --conflict inline\` then \`sh scripts/post-update.sh\` locally and open the PR, or give this repository a GitHub App with the \`workflows\` permission (the variable \`UPDATE_APP_CLIENT_ID\` and the secret \`UPDATE_APP_PRIVATE_KEY\`)."
           n=$(gh issue list --label template-update --state open --search "in:title ${TEMPLATE}" --json number -q '.[0].number')
           if [ -n "$n" ]; then gh issue edit "$n" --title "$title" --body "$body"
           else gh issue create --label template-update --title "$title" --body "$body"; fi

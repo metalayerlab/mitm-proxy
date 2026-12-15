@@ -4,7 +4,9 @@
 Template-owned: template-base; changes come through `copier update` (its decision 0001).
 Stdlib only (Python >= 3.11) plus git, so it runs in any stack's project.
 
-Another codebase is changed by an issue in its own repository, never from here (AGENTS.md).
+Another codebase is changed by an issue in its own repository, never from here (AGENTS.md):
+the agent files it when the user owns that repository, and drafts it for the user to confirm
+when not.
 So an Edit, Write or NotebookEdit is denied when its path belongs to another repository (a
 submodule, a clone, a sibling checkout) or to none. This repository's worktrees, the temp
 directory and Claude Code's own files (~/.claude: memory, plans) stay writable. It catches
@@ -23,8 +25,9 @@ import tempfile
 from pathlib import Path
 
 ADVICE = (
-    "Change another codebase by an issue in its own repository (search first, then draft it "
-    "for the user to confirm), or in a session opened there."
+    "Change another codebase by an issue in its own repository (search first; file it if the "
+    "user owns the repository, else draft it for the user to confirm), or in a session opened "
+    "there."
 )
 
 
